@@ -17,8 +17,18 @@ from gesture_activation.constants import (
 
 from fatigue_detection.eye_detector import EyeDetector
 from fatigue_detection.ear import compute_ear
+from fatigue_detection.mar import compute_mar
 from fatigue_detection.eye_state import EyeClosureTracker
-from fatigue_detection.constants import EYE_STATUS_DROWSY
+from fatigue_detection.mouth_state import YawnTracker
+from fatigue_detection.head_movement import HeadMovementTracker
+from fatigue_detection.constants import (
+    EYE_STATUS_DROWSY,
+    MOUTH_STATUS_YAWN,
+    VERTICAL_STATUS_DROOP,
+    YAW_STATUS_CENTERED,
+    YAW_STATUS_TURN_LEFT,
+    YAW_STATUS_TURN_RIGHT,
+)
 
 
 def get_state_color(state):
@@ -64,31 +74,65 @@ def draw_ui(frame, state, gesture, message, fps, gesture_counter, hold_frames):
     return frame
 
 
-def draw_fatigue_ui(frame, avg_ear, eye_status, closed_frames):
-    # Choose color based on eye status
-    if eye_status == EYE_STATUS_DROWSY:
-        status_color = (0, 0, 255)
-    elif eye_status == "CLOSED":
-        status_color = (0, 165, 255)
+def draw_fatigue_ui(frame, avg_ear, eye_status, closed_frames,
+                    mar_value, mouth_status, mar_threshold,
+                    norm_dy, vertical_status,
+                    yaw_proxy, yaw_status,
+                    calibrating):
+    y = 220
+    line = 28
+
+    # --- Calibration banner ---
+    if calibrating:
+        cv2.putText(frame, "CALIBRATING... keep head still, mouth closed",
+                    (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 255), 2)
+        return frame
+
+    # --- Eye info ---
+    eye_color = (0, 0, 255) if eye_status == EYE_STATUS_DROWSY else \
+                (0, 165, 255) if eye_status == "CLOSED" else (0, 255, 0)
+
+    cv2.putText(frame, f"EAR: {avg_ear:.2f}  Eye: {eye_status}",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, eye_color, 2)
+
+    # --- Mouth info (show raw MAR vs threshold) ---
+    y += line
+    thr_str = f"{mar_threshold:.2f}" if mar_threshold is not None else "--"
+    mouth_color = (0, 0, 255) if mouth_status == MOUTH_STATUS_YAWN else (0, 255, 0)
+    cv2.putText(frame, f"MAR: {mar_value:.2f} (thr {thr_str})  {mouth_status}",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, mouth_color, 2)
+
+    # --- Head droop (vertical) ---
+    y += line
+    vert_color = (0, 0, 255) if vertical_status == VERTICAL_STATUS_DROOP else (0, 255, 0)
+    cv2.putText(frame, f"Head dy: {norm_dy:+.3f}  {vertical_status}",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, vert_color, 2)
+
+    # --- Head yaw (turn) ---
+    y += line
+    if yaw_status == YAW_STATUS_TURN_LEFT or yaw_status == YAW_STATUS_TURN_RIGHT:
+        yaw_color = (0, 0, 255)
     else:
-        status_color = (0, 255, 0)
+        yaw_color = (0, 255, 0)
+    cv2.putText(frame, f"Yaw: {yaw_proxy:+.3f}  {yaw_status}",
+                (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, yaw_color, 2)
 
-    y_offset = 220
-
-    cv2.putText(frame, f"EAR: {avg_ear:.2f}", (20, y_offset),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-
-    cv2.putText(frame, f"Eye Status: {eye_status}", (20, y_offset + 35),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
-
-    cv2.putText(frame, f"Closed Frames: {closed_frames}", (20, y_offset + 70),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
-
-    # Flash warning if drowsy
+    # --- Alerts ---
+    y += line + 5
+    alerts = []
     if eye_status == EYE_STATUS_DROWSY:
-        cv2.putText(frame, "!! DROWSINESS DETECTED !!",
-                    (20, y_offset + 110),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 3)
+        alerts.append("DROWSY EYES")
+    if mouth_status == MOUTH_STATUS_YAWN:
+        alerts.append("YAWN")
+    if vertical_status == VERTICAL_STATUS_DROOP:
+        alerts.append("HEAD DROOP")
+    if yaw_status != YAW_STATUS_CENTERED:
+        alerts.append(f"HEAD {yaw_status}")
+
+    if alerts:
+        alert_text = "!! " + " + ".join(alerts) + " !!"
+        cv2.putText(frame, alert_text, (20, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 3)
 
     return frame
 
@@ -106,9 +150,12 @@ def main():
 
     eye_detector = EyeDetector()
     eye_tracker = EyeClosureTracker()
+    yawn_tracker = YawnTracker()
+    head_tracker = HeadMovementTracker()
 
     prev_time = time.time()
     avg_ear = 0.0
+    mar_value = 0.0
 
     print("Driver Fatigue Detection - Gesture Activation")
     print("Show THUMBS UP then OPEN PALM to activate.")
@@ -140,16 +187,42 @@ def main():
         else:
             # Fatigue monitoring phase
             face_result = eye_detector.detect(frame)
-            left_eye, right_eye = eye_detector.get_eye_points(face_result)
-            frame = eye_detector.draw_eye_landmarks(frame, face_result)
+            frame = eye_detector.draw_landmarks(frame, face_result)
 
+            # Eye closure
+            left_eye, right_eye = eye_detector.get_eye_points(face_result)
             if left_eye is not None and right_eye is not None:
                 left_ear = compute_ear(left_eye)
                 right_ear = compute_ear(right_eye)
                 avg_ear = (left_ear + right_ear) / 2.0
                 eye_tracker.update(avg_ear)
 
-            frame = draw_fatigue_ui(frame, avg_ear, eye_tracker.status, eye_tracker.closed_frames)
+            # Mouth / yawn
+            mouth_pts = eye_detector.get_mouth_points(face_result)
+            if mouth_pts is not None:
+                mar_value = compute_mar(mouth_pts)
+                yawn_tracker.update(mar_value)
+
+            # Head vertical droop (nose y-position)
+            face_height = eye_detector.get_face_height(face_result, frame.shape)
+            nose_x, nose_y = eye_detector.get_nose_tip(face_result, frame.shape)
+            if nose_y is not None and face_height is not None:
+                head_tracker.update(nose_y, face_height)
+
+            # Head yaw (turn left/right via geometry)
+            yaw_pts = eye_detector.get_yaw_landmarks(face_result)
+            if yaw_pts is not None:
+                head_tracker.update_yaw(*yaw_pts)
+
+            calibrating = not yawn_tracker.calibrated or not head_tracker.calibrated
+
+            frame = draw_fatigue_ui(
+                frame, avg_ear, eye_tracker.status, eye_tracker.closed_frames,
+                mar_value, yawn_tracker.status, yawn_tracker.mar_threshold,
+                head_tracker.norm_dy, head_tracker.vertical_status,
+                head_tracker.yaw_proxy, head_tracker.yaw_status,
+                calibrating,
+            )
 
         # Draw UI
         frame = draw_ui(
